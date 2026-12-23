@@ -544,6 +544,9 @@ bool Workers::dropUnpostableSlice(WorkerContext& worker, RdmaSlice* slice) {
     if (slice->word == PENDING &&
         !slice->task->cancel_requested.load(std::memory_order_acquire))
         return false;
+    // Roll back any pre-wire rail probe before updateSliceStatus can free
+    // slice.
+    cancelSliceProbe(slice);
     // Retire it the way a sweep would -- charge, count and set entry all go
     // back where they came from, each idempotently, since whichever path
     // resolved the slice may already have run them -- and updateSliceStatus
@@ -812,9 +815,6 @@ void Workers::asyncPostSend() {
                                              ? CANCELED
                                              : FAILED);
             } else if (dropUnpostableSlice(worker, slice)) {
-                // Path generated OK (admit may have armed a probe), then the
-                // slice was canceled before posting: roll back the admission.
-                cancelSliceProbe(slice);
                 slice = slice->next;
                 continue;
             } else {
@@ -839,137 +839,133 @@ void Workers::asyncPostSend() {
     }
 
     for (auto& entry : worker.requests) {
-        auto& path = entry.first;
-        auto& slices = entry.second;
-        if (slices.empty()) continue;
-        slices.erase(std::remove_if(slices.begin(), slices.end(),
-                                    [&](RdmaSlice* slice) {
-                                        if (!dropUnpostableSlice(worker, slice))
-                                            return false;
-                                        // Canceled after admit() armed a
-                                        // probe/trial but before the endpoint
-                                        // was obtained: roll back the
-                                        // admission.
-                                        cancelSliceProbe(slice);
-                                        return true;
-                                    }),
-                     slices.end());
-        if (slices.empty()) continue;
-        auto endpoint = getEndpoint(path);
-        if (!endpoint) {
-            std::vector<RdmaSlice*> clone;
-            slices.swap(clone);
-            for (auto slice : clone) {
-                if (dropUnpostableSlice(worker, slice)) {
-                    // Canceled after admit() armed a probe/trial: roll back.
-                    cancelSliceProbe(slice);
-                    continue;
-                }
-                slice->retry_count++;
-                releaseSliceQuota(slice, getCurrentTimeInNano());
-                if (slice->retry_count >=
-                    transport_->params_->workers.max_retry_count) {
-                    VLOG(1)
-                        << "Slice " << slice << " failed: retry count exceeded";
-                    LOG_EVERY_N(WARNING, 100)
-                        << "Slice " << slice << " failed: retry count exceeded";
-                    // No endpoint was obtained, so the admitted probe/trial
-                    // never reached the wire. Roll back its ownership before
-                    // recording the terminal endpoint failure.
-                    cancelSliceProbe(slice);
-                    disableEndpoint(slice);
-                    discountFromOwner(worker, slice);
-                    updateSliceStatus(slice, FAILED);
-                } else {
-                    // The re-submit moves the count to the lane it lands on.
-                    // No endpoint was obtained, so this slice never reached the
-                    // wire on the rail admit() selected: clear any probe/trial
-                    // it armed so the rail is not stranded.
-                    cancelSliceProbe(slice);
-                    submitFromTick(worker, slice);
-                }
-            }
-            continue;
-        }
+        postPathBatch(worker, entry.first, entry.second);
+    }
+}
 
-        // RFC #2792 (opt-in): these slices all contend for one NIC path
-        // (local NIC -> remote NIC). submitSlices posts as many as the QP
-        // budget allows and returns num_submitted; the rest wait for the next
-        // round. Ordering by deadline urgency here means a flow about to miss
-        // its deadline claims the shared NIC's QP slots ahead of looser flows.
-        // Default (deadline_bw_arbitration_ == false) leaves order untouched,
-        // so behavior is byte-identical to today's FIFO / equal split.
-        if (deadline_bw_arbitration_) {
-            orderByDeadline(slices, path.local_device_id,
-                            getCurrentTimeInNano());
-        }
-
-        // Everything a completion's poller must find is written before the
-        // work request can reach the wire: with a shared queue pair another
-        // lane may poll the completion before submitSlices returns, and a
-        // poller that finds no posted device on the slice would leave the
-        // device's backlog holding these bytes for good.
-        const uint64_t post_ts = getCurrentTimeInNano();
-        int num_submitted = endpoint->submitSlices(
-            slices, tl_wid,
-            [&](RdmaSlice* posted) { markPosted(worker, posted, post_ts); });
-        int first_failed = num_submitted;
-        for (int id = 0; id < num_submitted; ++id) {
-            if (slices[id]->failed) {
-                first_failed = id;
-                break;
-            }
-        }
-        // A partial post can leave an accepted prefix with no signaled tail.
-        // Retire this local QP so ERR flushes every accepted WR; this local
-        // posting failure must not be recorded as a failed rail.
-        if (first_failed > 0 && first_failed < num_submitted &&
-            !slices[first_failed - 1]->completion_signaled &&
-            path.local_device_id >= 0 &&
-            path.local_device_id <
-                static_cast<int>(transport_->context_set_.size())) {
-            auto* context =
-                transport_->context_set_[path.local_device_id].get();
-            if (context && context->endpointStore())
-                context->endpointStore()->remove(endpoint.get());
-        }
-        for (int id = first_failed; id < num_submitted; ++id) {
-            auto slice = slices[id];
-            if (!slice->failed) continue;
-            // Rejected by the hardware: it never went on the wire, so take
-            // back what the hook put in place.
-            worker.inflight_slice_set.erase(slice);
-            releaseSliceQuota(slice, post_ts);
-            if (slice->task->cancel_requested.load(std::memory_order_acquire)) {
-                // Canceled after admit() armed a probe/trial and HW rejected
-                // the post: roll back the admission.
-                cancelSliceProbe(slice);
-                discountFromOwner(worker, slice);
-                updateSliceStatus(slice, CANCELED);
+uint64_t Workers::postPathBatch(WorkerContext& worker, const PostPath& path,
+                                std::vector<RdmaSlice*>& slices) {
+    if (slices.empty()) return 0;
+    slices.erase(std::remove_if(slices.begin(), slices.end(),
+                                [&](RdmaSlice* slice) {
+                                    return dropUnpostableSlice(worker, slice);
+                                }),
+                 slices.end());
+    if (slices.empty()) return 0;
+    auto endpoint = getEndpoint(path);
+    if (!endpoint) {
+        std::vector<RdmaSlice*> clone;
+        slices.swap(clone);
+        for (auto slice : clone) {
+            if (dropUnpostableSlice(worker, slice)) {
                 continue;
             }
             slice->retry_count++;
+            releaseSliceQuota(slice, getCurrentTimeInNano());
             if (slice->retry_count >=
                 transport_->params_->workers.max_retry_count) {
-                LOG(WARNING)
+                VLOG(1) << "Slice " << slice << " failed: retry count exceeded";
+                LOG_EVERY_N(WARNING, 100)
                     << "Slice " << slice << " failed: retry count exceeded";
-                // This attempt never reached the wire, including its final
-                // retry, so it cannot complete the probe it admitted.
+                // No endpoint was obtained, so the admitted probe/trial
+                // never reached the wire. Roll back its ownership before
+                // recording the terminal endpoint failure.
                 cancelSliceProbe(slice);
+                disableEndpoint(slice);
                 discountFromOwner(worker, slice);
                 updateSliceStatus(slice, FAILED);
             } else {
-                // Rejected by hardware before reaching the wire: clear any
-                // probe/trial admit() armed on the selected rail.
+                // The re-submit moves the count to the lane it lands on.
+                // No endpoint was obtained, so this slice never reached the
+                // wire on the rail admit() selected: clear any probe/trial
+                // it armed so the rail is not stranded.
                 cancelSliceProbe(slice);
                 submitFromTick(worker, slice);
             }
         }
+        return 0;
+    }
 
-        if (num_submitted) {
-            slices.erase(slices.begin(), slices.begin() + num_submitted);
+    // RFC #2792 (opt-in): these slices all contend for one NIC path
+    // (local NIC -> remote NIC). submitSlices posts as many as the QP
+    // budget allows and returns num_submitted; the rest wait for the next
+    // round. Ordering by deadline urgency here means a flow about to miss
+    // its deadline claims the shared NIC's QP slots ahead of looser flows.
+    // Default (deadline_bw_arbitration_ == false) leaves order untouched,
+    // so behavior is byte-identical to today's FIFO / equal split.
+    if (deadline_bw_arbitration_) {
+        orderByDeadline(slices, path.local_device_id, getCurrentTimeInNano());
+    }
+
+    // Everything a completion's poller must find is written before the
+    // work request can reach the wire: with a shared queue pair another
+    // lane may poll the completion before submitSlices returns, and a
+    // poller that finds no posted device on the slice would leave the
+    // device's backlog holding these bytes for good.
+    const uint64_t post_ts = getCurrentTimeInNano();
+    uint64_t posted_bytes = 0;
+    int num_submitted =
+        endpoint->submitSlices(slices, tl_wid, [&](RdmaSlice* posted) {
+            posted_bytes += posted->length;
+            markPosted(worker, posted, post_ts);
+        });
+    int first_failed = num_submitted;
+    for (int id = 0; id < num_submitted; ++id) {
+        if (slices[id]->failed) {
+            first_failed = id;
+            break;
         }
     }
+    // A partial post can leave an accepted prefix with no signaled tail.
+    // Retire this local QP so ERR flushes every accepted WR; this local
+    // posting failure must not be recorded as a failed rail.
+    if (first_failed > 0 && first_failed < num_submitted &&
+        !slices[first_failed - 1]->completion_signaled &&
+        path.local_device_id >= 0 &&
+        path.local_device_id <
+            static_cast<int>(transport_->context_set_.size())) {
+        auto* context = transport_->context_set_[path.local_device_id].get();
+        if (context && context->endpointStore())
+            context->endpointStore()->remove(endpoint.get());
+    }
+    for (int id = first_failed; id < num_submitted; ++id) {
+        auto slice = slices[id];
+        if (!slice->failed) continue;
+        // Rejected by the hardware: it never went on the wire, so take
+        // back what the hook put in place.
+        posted_bytes -= slice->length;
+        worker.inflight_slice_set.erase(slice);
+        releaseSliceQuota(slice, post_ts);
+        if (slice->task->cancel_requested.load(std::memory_order_acquire)) {
+            // Canceled after admit() armed a probe/trial and HW rejected
+            // the post: roll back the admission.
+            cancelSliceProbe(slice);
+            discountFromOwner(worker, slice);
+            updateSliceStatus(slice, CANCELED);
+            continue;
+        }
+        slice->retry_count++;
+        if (slice->retry_count >=
+            transport_->params_->workers.max_retry_count) {
+            LOG(WARNING) << "Slice " << slice
+                         << " failed: retry count exceeded";
+            // This attempt never reached the wire, including its final
+            // retry, so it cannot complete the probe it admitted.
+            cancelSliceProbe(slice);
+            discountFromOwner(worker, slice);
+            updateSliceStatus(slice, FAILED);
+        } else {
+            // Rejected by hardware before reaching the wire: clear any
+            // probe/trial admit() armed on the selected rail.
+            cancelSliceProbe(slice);
+            submitFromTick(worker, slice);
+        }
+    }
+
+    if (num_submitted) {
+        slices.erase(slices.begin(), slices.begin() + num_submitted);
+    }
+    return posted_bytes;
 }
 
 void Workers::promoteTimedOutRequests(WorkerContext& worker) {

@@ -600,6 +600,9 @@ class Workers {
     // Opt-in deadline-aware bandwidth arbitration within a priority tier
     // (RFC #2792). Default false = original FIFO order (equal bandwidth split).
     bool deadline_bw_arbitration_ = false;
+
+    uint64_t postPathBatch(WorkerContext& worker, const PostPath& path,
+                           std::vector<RdmaSlice*>& slices);
 };
 }  // namespace tent
 }  // namespace mooncake
