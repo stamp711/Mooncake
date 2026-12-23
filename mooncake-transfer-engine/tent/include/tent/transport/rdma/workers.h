@@ -29,6 +29,7 @@
 
 #include "context.h"
 #include "rail_monitor.h"
+#include "tent/transport/rdma/read_pacer.h"
 #include "tent/common/utils/os.h"
 #include "tent/common/concurrent/bounded_mpsc_queue.h"
 #include "tent/common/types.h"
@@ -371,6 +372,7 @@ class Workers {
         std::thread thread;
         BoundedSliceQueue queues[kNumPriorityLevels];  // Priority queues
         GroupedRequests requests;
+        std::vector<NicReadQueues> read_nics;
         // Only this lane may touch its own set, so slices swept by another
         // lane are handed over here and erased on this lane's next pass.
         // Empty unless queue pairs are shared (qp_pools), so the mutex is
@@ -601,8 +603,13 @@ class Workers {
     // (RFC #2792). Default false = original FIFO order (equal bandwidth split).
     bool deadline_bw_arbitration_ = false;
 
+    void updatePacerLinkSpeed(int dev_id, double gbps);
     uint64_t postPathBatch(WorkerContext& worker, const PostPath& path,
                            std::vector<RdmaSlice*>& slices);
+    void dispatchPacedReads(WorkerContext& worker);
+
+    std::unique_ptr<NicPacer[]> pacers_;
+    size_t num_pacers_ = 0;
 };
 }  // namespace tent
 }  // namespace mooncake

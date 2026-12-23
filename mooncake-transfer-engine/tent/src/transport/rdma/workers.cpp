@@ -253,6 +253,40 @@ Workers::Workers(RdmaTransport* transport)
     device_selector_->setSchedulingParams(params);
     device_selector_->auditStrictLocalNuma();
 
+    const double read_pacing_ratio =
+        std::max(0.0, conf->get("transports/rdma/read_pacing_ratio", 0.0));
+    const double read_pacing_rate_gbps =
+        std::max(0.0, conf->get("transports/rdma/read_pacing_rate_gbps", 0.0));
+    const uint64_t read_pacing_burst_bytes =
+        std::max(kMinReadPacingBurstBytes,
+                 conf->get<uint64_t>("transports/rdma/read_pacing_burst_bytes",
+                                     kDefaultReadPacingBurstBytes));
+
+    const uint64_t explicit_bps = NicPacer::gbpsToBps(read_pacing_rate_gbps);
+    if (explicit_bps > 0 && read_pacing_ratio > 0.0) {
+        LOG(WARNING) << "Both transports/rdma/read_pacing_rate_gbps ("
+                     << read_pacing_rate_gbps
+                     << ") and transports/rdma/read_pacing_ratio ("
+                     << read_pacing_ratio
+                     << ") are set; read_pacing_rate_gbps takes precedence";
+    }
+    if ((explicit_bps > 0 || read_pacing_ratio > 0.0) &&
+        !transport_->context_set_.empty()) {
+        const double effective_ratio =
+            explicit_bps > 0 ? 0.0 : read_pacing_ratio;
+        LOG(INFO) << "RDMA READ pacing enabled: rate_gbps="
+                  << read_pacing_rate_gbps << ", ratio=" << effective_ratio
+                  << ", burst_bytes=" << read_pacing_burst_bytes;
+        num_pacers_ = transport_->context_set_.size();
+        pacers_ = std::make_unique<NicPacer[]>(num_pacers_);
+        for (size_t dev_id = 0; dev_id < num_pacers_; ++dev_id) {
+            pacers_[dev_id].rate_bps.store(explicit_bps,
+                                           std::memory_order_relaxed);
+            pacers_[dev_id].link_rate_ratio = effective_ratio;
+            pacers_[dev_id].burst_bytes = read_pacing_burst_bytes;
+        }
+    }
+
     // Seed each device from its context. context_set_ is indexed by NicID,
     // the same id the selector uses. Three cases:
     //   - no usable context (DEVICE_UNINIT: initializeContexts() replaced a
@@ -279,6 +313,8 @@ Workers::Workers(RdmaTransport* transport)
             continue;
         }
         device_selector_->setDeviceBandwidth(dev_id, context->linkSpeedGbps());
+        updatePacerLinkSpeed(static_cast<int>(dev_id),
+                             context->linkSpeedGbps());
         device_selector_->setDeviceAvailable(
             dev_id, status == RdmaContext::DEVICE_ENABLED);
     }
@@ -308,6 +344,9 @@ Status Workers::start() {
             "transports/rdma/max_timeout_ns", kDefaultMaxTimeoutNs);
         worker_context_ = new WorkerContext[num_workers_];
         for (size_t id = 0; id < num_workers_; ++id) {
+            if (num_pacers_ > 0) {
+                worker_context_[id].read_nics.resize(num_pacers_);
+            }
             worker_context_[id].thread =
                 std::thread([this, id] { workerThread(id); });
         }
@@ -780,6 +819,10 @@ void Workers::asyncPostSend() {
         if (!result.empty()) break;
     }
 
+    // Resolving 256 multi-peer slices can span many pacer burst intervals;
+    // service ready paced reads along the way.
+    constexpr size_t kPacedReadDispatchStride = 8;
+    size_t queued_reads = 0;
     bool has_last_path = false;
     PostPath last_path{};
     std::vector<RdmaSlice*>* last_path_vec = nullptr;
@@ -791,8 +834,10 @@ void Workers::asyncPostSend() {
         if (slice_list.num_slices == 0) continue;
         auto slice = slice_list.first;
         for (int id = 0; id < slice_list.num_slices; ++id) {
+            // Read next before slice can be posted, completed, and freed.
+            auto* next_slice = slice->next;
             if (dropUnpostableSlice(worker, slice)) {
-                slice = slice->next;
+                slice = next_slice;
                 continue;
             }
             auto status = generatePostPath(slice);
@@ -815,8 +860,17 @@ void Workers::asyncPostSend() {
                                              ? CANCELED
                                              : FAILED);
             } else if (dropUnpostableSlice(worker, slice)) {
-                slice = slice->next;
+                slice = next_slice;
                 continue;
+            } else if (slice->task->request.opcode == Request::READ &&
+                       slice->source_dev_id >= 0 &&
+                       static_cast<size_t>(slice->source_dev_id) <
+                           worker.read_nics.size()) {
+                worker.read_nics[slice->source_dev_id].pushBack(slice->priority,
+                                                                slice);
+                if (++queued_reads % kPacedReadDispatchStride == 0) {
+                    dispatchPacedReads(worker);
+                }
             } else {
                 PostPath path{
                     .local_device_id = slice->source_dev_id,
@@ -829,7 +883,7 @@ void Workers::asyncPostSend() {
                 }
                 last_path_vec->push_back(slice);
             }
-            slice = slice->next;
+            slice = next_slice;
         }
     }
     // Release the round's snapshot pins; the next round resolves afresh.
@@ -840,6 +894,10 @@ void Workers::asyncPostSend() {
 
     for (auto& entry : worker.requests) {
         postPathBatch(worker, entry.first, entry.second);
+    }
+
+    if (!worker.read_nics.empty()) {
+        dispatchPacedReads(worker);
     }
 }
 
@@ -968,12 +1026,71 @@ uint64_t Workers::postPathBatch(WorkerContext& worker, const PostPath& path,
     return posted_bytes;
 }
 
+void Workers::dispatchPacedReads(WorkerContext& worker) {
+    uint64_t now_ns = 0;
+    for (size_t nic = 0; nic < worker.read_nics.size(); ++nic) {
+        auto& nic_q = worker.read_nics[nic];
+        if (nic_q.empty()) continue;
+        uint64_t claimed = UINT64_MAX;
+        uint64_t rate = 0;
+        const auto* ctx = transport_->context_set_[nic].get();
+        if (ctx && ctx->status() == RdmaContext::DEVICE_ENABLED) {
+            if (now_ns == 0) now_ns = getCurrentTimeInNano();
+            auto& pacer = pacers_[nic];
+            if (now_ns < nic_q.blocked_until_ns &&
+                nic_q.blocked_seq ==
+                    pacer.refund_seq.load(std::memory_order_relaxed)) {
+                continue;
+            }
+            rate = pacer.rate_bps.load(std::memory_order_relaxed);
+            if (rate > 0) {
+                claimed = nic_q.claimBytes(pacer.burst_bytes);
+                if (!pacer.tryAcquire(claimed, now_ns, rate,
+                                      nic_q.blocked_until_ns,
+                                      nic_q.blocked_seq)) {
+                    continue;
+                }
+            }
+        }
+        const uint64_t sent =
+            nic_q.drain(claimed, [&](std::vector<RdmaSlice*>& batch) {
+                const RdmaSlice* h = batch.front();
+                return postPathBatch(
+                    worker,
+                    {h->source_dev_id, h->task->request.target_id,
+                     h->target_dev_id},
+                    batch);
+            });
+        if (rate > 0) pacers_[nic].releaseUnused(claimed, sent, rate);
+    }
+}
+
 void Workers::promoteTimedOutRequests(WorkerContext& worker) {
     uint64_t current_ts = getCurrentTimeInNano();
     if (current_ts < worker.next_promotion_check_ns) return;
 
     // Set next check time (1ms from now)
     worker.next_promotion_check_ns = current_ts + 1000000ull;
+
+    // Unposted paced reads are not in inflight_slice_set yet.
+    auto drop_read = [&](RdmaSlice* slice) {
+        if (dropUnpostableSlice(worker, slice)) return true;
+        if (current_ts > slice->enqueue_ts &&
+            current_ts - slice->enqueue_ts > slice_timeout_ns_) {
+            LOG_EVERY_N(WARNING, 100)
+                << "Slice " << slice
+                << " failed: transfer timeout (queued read)";
+            cancelSliceProbe(slice);
+            retireSweptSlice(worker, slice, current_ts, nullptr);
+            updateSliceStatus(slice, TIMEOUT);
+            return true;
+        }
+        return false;
+    };
+    for (auto& nic_q : worker.read_nics) {
+        nic_q.sweepAndPromote(current_ts, priority_promotion_timeout_ns_,
+                              priority_promotion_per_entry_, drop_read);
+    }
 
     // Drain one level, promote the entries the policy selects to `to`, and put
     // the rest back on `from` in their original order. Returns true if anything
@@ -1760,6 +1877,19 @@ void Workers::refreshLinkSpeed(int dev_id, RdmaContext& context) {
                                                    : "encoded rate")
                  << "), re-seeding its bandwidth estimate";
     device_selector_->setDeviceBandwidth(dev_id, after);
+    updatePacerLinkSpeed(dev_id, after);
+}
+
+void Workers::updatePacerLinkSpeed(int dev_id, double gbps) {
+    if (!pacers_ || dev_id < 0 || static_cast<size_t>(dev_id) >= num_pacers_) {
+        return;
+    }
+    const auto& p = device_selector_->getSchedulingParams();
+    const double effective_gbps =
+        (gbps >= p.min_bandwidth_gbps && gbps <= p.max_bandwidth_gbps)
+            ? gbps
+            : p.default_bandwidth_gbps;
+    pacers_[dev_id].setRateFromLinkGbps(effective_gbps);
 }
 
 void Workers::reclaimEndpoints() {
